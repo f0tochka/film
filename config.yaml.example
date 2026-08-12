@@ -1,0 +1,35 @@
+# Example configuration for process_photos.py
+
+input_dir: input
+output_dir: output
+processed_dir: processed
+prompt_state_file: prompt_state.json
+
+# Animation duration and fps
+duration: 3.0
+fps: 30
+
+# If document detection fails, center crop with this proportion
+center_crop_proportion: 0.85
+
+# Optional: extra text appended to each generated prompt
+prompt_extra: "Use warm vintage tones, subtle film grain, and cinematic lighting."
+
+# Optional command templates for external systems:
+# - ollama_cmd: a shell template to refine or produce a prompt. Must contain placeholders: {model}, {image}, {prompt}
+#   Example: "ollama run {model} --prompt \"{prompt}\" --image {image}"
+# - kandinsky_cmd: a shell template to produce a video from the model. Must contain: {model}, {prompt}, {image}, {output}
+#   Example: "kandinsky-cli run --model {model} --prompt \"{prompt}\" --input {image} --output {output}"
+# If these are not set, the pipeline uses internal fallbacks (simple prompt generator and built-in Ken Burns animation).
+
+#ollama_cmd: "ollama run {model} --prompt \"{prompt}\" --image {image}"
+#ollama_model: "qwen"
+
+#kandinsky_cmd: "kandinsky-cli run --model {model} --prompt \"{prompt}\" --input {image} --output {output}"
+#kandinsky_model: "Kandinsky-5.0-Video-Lite"
+
+# Optional: external colorize command template (input/output placeholders)
+#colorize_cmd: "colorize-cli --input {input} --output {output}"
+
+# Output concatenated filename
+concatenated_filename: all_videos_concatenated.mp4

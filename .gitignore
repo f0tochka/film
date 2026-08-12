@@ -1,0 +1,8 @@
+# virtualenv
+.venv/
+
+# outputs
+output/
+processed/
+prompt_state.json
+__tmp_* 
