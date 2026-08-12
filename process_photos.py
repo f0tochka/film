@@ -33,12 +33,105 @@ import cv2
 import numpy as np
 from PIL import Image
 
+# HTTP requests (for Ollama HTTP API)
+import requests
+
+# lazy optional imports for local captioning (BLIP)
+try:
+    import torch
+    from transformers import BlipProcessor, BlipForConditionalGeneration
+    _HAS_BLIP = True
+except Exception:
+    _HAS_BLIP = False
+
 # moviepy used for concatenation
 try:
     from moviepy.editor import VideoFileClip, concatenate_videoclips
 except Exception:
     VideoFileClip = None
     concatenate_videoclips = None
+
+
+# ---- Optional local captioner (BLIP) support ----
+class Captioner:
+    """Lazy loader for a BLIP captioning model (optional)."""
+
+    def __init__(self, model_name: str = "Salesforce/blip-image-captioning-base", device: Optional[str] = None):
+        self.model_name = model_name
+        self.device = device or ("cuda" if _HAS_BLIP and torch.cuda.is_available() else "cpu")
+        self.processor = None
+        self.model = None
+
+    def load(self):
+        if not _HAS_BLIP:
+            raise RuntimeError("transformers/torch not installed — cannot use local captioner. Install 'transformers' and 'torch' to enable BLIP captioning.")
+        if self.processor is None:
+            self.processor = BlipProcessor.from_pretrained(self.model_name)
+            self.model = BlipForConditionalGeneration.from_pretrained(self.model_name).to(self.device)
+
+    def caption(self, image_path: Path) -> str:
+        self.load()
+        image = Image.open(image_path).convert("RGB")
+        inputs = self.processor(images=image, return_tensors="pt").to(self.device)
+        with torch.no_grad():
+            out = self.model.generate(**inputs, max_new_tokens=64)
+        caption = self.processor.decode(out[0], skip_special_tokens=True)
+        return caption
+
+
+# ---- Ollama HTTP helper (tolerant) ----
+def call_ollama_http(server_url: str, model: str, prompt: str, timeout: int = 60) -> Optional[str]:
+    """Call an Ollama-style HTTP endpoint. This function is tolerant to variations in responses.
+
+    Expected generic endpoint: POST {server_url}/api/generate with JSON {"model":..., "prompt":...}
+    But implementations vary; this helper tries to parse JSON when possible and falls back to text.
+    """
+    api_url = server_url.rstrip("/") + "/api/generate"
+    payload = {"model": model, "prompt": prompt}
+    try:
+        resp = requests.post(api_url, json=payload, timeout=timeout)
+    except Exception as e:
+        logging.warning("Failed to reach Ollama HTTP API at %s: %s", api_url, e)
+        return None
+
+    # try parse json
+    try:
+        j = resp.json()
+    except Exception:
+        text = resp.text.strip()
+        return text if text else None
+
+    # Common fields: 'output', 'text', 'choices', 'result' — try them
+    if isinstance(j, dict):
+        for key in ("output", "text", "result", "choices", "outputs"):
+            if key in j:
+                val = j[key]
+                if isinstance(val, list) and val:
+                    # pick first item's text-like field
+                    first = val[0]
+                    if isinstance(first, dict):
+                        for sub in ("text", "message", "content"):
+                            if sub in first:
+                                return first[sub]
+                    elif isinstance(first, str):
+                        return first
+                elif isinstance(val, str):
+                    return val
+        # fallback: join all string values
+        strings = []
+        def collect_strings(x):
+            if isinstance(x, str):
+                strings.append(x)
+            elif isinstance(x, dict):
+                for v in x.values():
+                    collect_strings(v)
+            elif isinstance(x, list):
+                for v in x:
+                    collect_strings(v)
+        collect_strings(j)
+        return "\n".join(strings) if strings else None
+
+    return None
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
@@ -67,12 +160,16 @@ class PromptManager:
         except Exception:
             logging.warning("Could not persist prompt state")
 
-    def generate(self, image_path: Path, idx: int, config: dict) -> str:
+    def generate(self, image_path: Path, idx: int, config: dict, caption: Optional[str] = None) -> str:
         # Basic prompt skeleton
         base = (
             "Revive this vintage photograph: restore natural colors, enhance facial details if present, "
             "preserve film-like grain, and create a subtle, tasteful animation suitable for a 3-second loop."
         )
+
+        # incorporate provided caption (from local captioner) so prompts are image-aware
+        if caption:
+            base = f"Image description: {caption}. " + base
 
         # incorporate previous prompts to keep style
         prev = self.state.get("prompts", [])
@@ -102,6 +199,16 @@ class PromptManager:
                     prompt = refined
             except subprocess.CalledProcessError as e:
                 logging.warning("OLLAMA_CMD failed: %s", e)
+
+        # If configured to use Ollama HTTP API, call it to refine/generate a prompt (tolerant helper)
+        if config.get("use_ollama_http"):
+            server = config.get("ollama_server_url")
+            model = config.get("ollama_model")
+            if server and model:
+                logging.info("Calling Ollama HTTP API at %s to refine prompt", server)
+                refined = call_ollama_http(server, model, prompt, timeout=config.get("ollama_timeout", 60))
+                if refined:
+                    prompt = refined
 
         self.add_prompt(prompt)
         return prompt
@@ -279,8 +386,19 @@ def process_one(image_path: Path, out_videos_dir: Path, processed_dir: Path, idx
     processed_path = processed_dir / f"{image_path.stem}_processed.jpg"
     write_image_cv(processed_path, colored)
 
-    # generate prompt
-    prompt = prompt_manager.generate(processed_path, idx, config)
+    # generate prompt (optionally use local captioner to make prompt image-aware)
+    caption = None
+    if config.get("use_blip"):
+        try:
+            if not hasattr(process_one, "_captioner"):
+                process_one._captioner = Captioner(config.get("blip_model_name", "Salesforce/blip-image-captioning-base"))
+            caption = process_one._captioner.caption(processed_path)
+            logging.info("Generated caption for %s: %s", image_path.name, caption)
+        except Exception as e:
+            logging.warning("BLIP captioning failed for %s: %s", image_path, e)
+            caption = None
+
+    prompt = prompt_manager.generate(processed_path, idx, config, caption=caption)
 
     # produce animation video
     out_videos_dir.mkdir(parents=True, exist_ok=True)
@@ -361,6 +479,26 @@ def main():
 
     prompt_state = Path(config.get("prompt_state_file", "prompt_state.json"))
     pm = PromptManager(prompt_state)
+
+    # If configured, perform a quick Ollama HTTP availability and model test before processing images.
+    if config.get("use_ollama_http"):
+        server = config.get("ollama_server_url")
+        model = config.get("ollama_model")
+        timeout = config.get("ollama_timeout", 10)
+        if not server or not model:
+            logging.error("use_ollama_http is true but ollama_server_url or ollama_model is not set in config")
+            sys.exit(1)
+        logging.info("Testing Ollama HTTP API at %s for model %s", server, model)
+        test_prompt = "System check: please respond briefly with OK to confirm model is available."
+        try:
+            resp = call_ollama_http(server, model, test_prompt, timeout=timeout)
+            if not resp:
+                logging.error("Ollama HTTP API responded but returned empty output. Check server/model.")
+                sys.exit(1)
+            logging.info("Ollama test response (truncated): %s", (resp or "").splitlines()[0][:200])
+        except Exception as e:
+            logging.error("Failed to call Ollama HTTP API: %s", e)
+            sys.exit(1)
 
     images = find_images(input_dir)
     logging.info("Found %d images in %s", len(images), input_dir)

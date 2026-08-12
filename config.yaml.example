@@ -22,6 +22,18 @@ prompt_extra: "Use warm vintage tones, subtle film grain, and cinematic lighting
 #   Example: "kandinsky-cli run --model {model} --prompt \"{prompt}\" --input {image} --output {output}"
 # If these are not set, the pipeline uses internal fallbacks (simple prompt generator and built-in Ken Burns animation).
 
+# If you prefer to call Ollama via HTTP API instead of CLI, set use_ollama_http to true and provide ollama_server_url/ollama_model.
+use_ollama_http: false
+ollama_server_url: "http://localhost:11434"
+ollama_model: "qwen-2.5:7b"      # set to the Ollama model you pulled (you said: qwen 2.5:7b)
+ollama_timeout: 60
+
+# Optionally use a local image captioner (BLIP) to extract image-aware descriptions before refining the prompt.
+# This helps when you can't run a large vision-language model in Ollama due to limited VRAM.
+use_blip: false
+blip_model_name: "Salesforce/blip-image-captioning-base"
+
+# Example (CLI) templates (leave commented if using HTTP mode)
 #ollama_cmd: "ollama run {model} --prompt \"{prompt}\" --image {image}"
 #ollama_model: "qwen"
 
